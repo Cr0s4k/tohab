@@ -2,12 +2,12 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { streamSSE } from 'hono/streaming';
 import { requireAuth, type AuthedEnv } from '../auth.ts';
-import { transaction } from '../db.ts';
 import {
 	COLLECTIONS,
 	clockSkew,
 	docsSince,
 	getDocForUpdate,
+	pushTransaction,
 	rowToDoc,
 	stats,
 	writeDoc
@@ -56,7 +56,7 @@ export function createSyncRoutes() {
 		if (collection === 'habitRevisions' && !understandsHistory) {
 			return c.json({ error: 'Update Tohab to sync habit history.' }, 426);
 		}
-		const conflicts = await transaction(async (tx) => {
+		const conflicts = await pushTransaction(userId, collection, async (tx) => {
 			const out: Record<string, unknown>[] = [];
 			for (const row of rows) {
 				const incoming = row.newDocumentState;
