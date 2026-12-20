@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, max, or, sql } from 'drizzle-orm';
-import { db, type Executor } from '../db.ts';
+import { db, transaction, type Executor } from '../db.ts';
 import {
 	calendarPublications,
 	docs,
@@ -8,6 +8,24 @@ import {
 } from '../schema.ts';
 
 export const COLLECTIONS = new Set(['tasks', 'projects', 'habits', 'habitRevisions', 'habitLogs', 'habitEntryActions', 'activity']);
+
+/**
+ * Serialize pushes for one pull cursor. A sequence assigns revisions before commit,
+ * so a later revision could otherwise become visible first. Take the lock before
+ * checking assumed states too, since FOR UPDATE cannot lock a missing document.
+ * Hash collisions only serialize unrelated pushes. Postgres releases the lock on
+ * commit or rollback.
+ */
+export function pushTransaction<T>(
+	userId: string,
+	collection: string,
+	fn: (tx: Executor) => Promise<T>
+): Promise<T> {
+	return transaction(async (tx) => {
+		await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${userId}), hashtext(${collection}))`);
+		return fn(tx);
+	});
+}
 
 export async function liveDocs(userId: string, collection: string): Promise<DocRow[]> {
 	return db

@@ -3,6 +3,9 @@
  * run on separate pool connections, so two clients can be inside the conflict check at the
  * same time. A lost update here is silent — the losing client believes its write landed.
  */
+import { sql } from 'drizzle-orm';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pushTransaction, writeDoc } from '../src/repositories/documents.ts';
 import { cleanup, signIn } from './helpers.ts';
 import { createReporter } from '../../test/assertions.ts';
 
@@ -50,8 +53,8 @@ async function push(user: string, rows: unknown[], collection = 'tasks') {
 	return res.json() as Promise<any[]>;
 }
 
-async function pull(user: string, collection = 'tasks') {
-	const q = new URLSearchParams({ collection, cursor: '0', id: '', limit: '200' });
+async function pull(user: string, collection = 'tasks', checkpoint = { cursor: 0, id: '' }) {
+	const q = new URLSearchParams({ collection, cursor: String(checkpoint.cursor), id: checkpoint.id, limit: '200' });
 	const res = await fetch(`${BASE}/pull?${q}`, { headers: headers(user) });
 	return res.json() as Promise<{ documents: any[]; checkpoint: { cursor: number; id: string } }>;
 }
@@ -108,17 +111,42 @@ const fan = await Promise.all(
 check('independent concurrent writes never conflict', fan.every((c) => c.length === 0), true);
 check('all independent writes are stored', (await pull(fanUser)).documents.length, 12);
 
-// --- 4. Revisions stay strictly increasing under concurrency, so cursors never skip. ---
-const revs = (await pull(fanUser)).documents.length;
-const page = await pull(fanUser);
-const sortedRevs = page.documents.map((_, i) => i);
-check('pull returns every document once', page.documents.length, revs);
-check(
-	'document ids are unique',
-	new Set(page.documents.map((d) => d.id)).size,
-	page.documents.length
-);
-void sortedRevs;
+// Hold a real write open while a second push either finishes or blocks behind it.
+// Observe the lock directly so the test never assumes a request arrived after a sleep.
+async function overlap(label: string, secondId: string) {
+	const session = await signIn(label);
+	cookies.set(label, session.cookie);
+	let second!: Promise<any[]>;
+	const during = await pushTransaction(session.userId, 'tasks', async (tx) => {
+		await writeDoc(tx, session.userId, 'tasks', task('first', 100));
+		let finished = false;
+		second = push(label, [{ newDocumentState: task(secondId, 200) }]).finally(() => {
+			finished = true;
+		});
+		const deadline = Date.now() + 5000;
+		while (!finished) {
+			const result = await tx.execute(sql`
+				select 1 from pg_locks
+				where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1
+			`);
+			if (result.rows.length) break;
+			if (Date.now() >= deadline) throw new Error('Second push neither completed nor blocked');
+			await delay(10);
+		}
+		return pull(label);
+	});
+	const conflicts = await second;
+	const after = await pull(label, 'tasks', during.checkpoint);
+	return { conflicts, documents: [...during.documents, ...after.documents] };
+}
+
+const ordered = await overlap('ordered', 'second');
+check('independent insert succeeds', ordered.conflicts, []);
+check('incremental pulls see both commits in order', ordered.documents.map((d) => d.id), ['first', 'second']);
+
+const duplicate = await overlap('duplicate', 'first');
+check('concurrent blind insert returns the winning master', duplicate.conflicts.map((d) => [d.id, d.updatedAt]), [['first', 100]]);
+check('original insert survives', duplicate.documents.map((d) => [d.id, d.updatedAt]), [['first', 100]]);
 
 await cleanup();
 reporter.finish();

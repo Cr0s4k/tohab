@@ -14,10 +14,14 @@ endpoints:
 
 All three require a session cookie and answer `401` without one.
 
-**Checkpoints ride on a server-owned revision counter, not timestamps.** Every write gets
-`rev = max(rev) + 1` for that user, and pull cursors page through `(rev, id)`. A device
-with a skewed clock therefore can never make the cursor jump past documents it hasn't
-received.
+**Checkpoints use a server-owned revision sequence.** Every write takes the next value
+from the PostgreSQL `docs_rev` sequence. Pulls page through `(rev, id)` for one user and
+collection, so a device with a skewed clock cannot move the cursor past unseen documents.
+
+PostgreSQL allocates sequence numbers before commit. To keep a later revision from becoming
+visible ahead of an earlier one, each push takes a transaction-scoped advisory lock for its
+user and collection before checking for conflicts. This also covers simultaneous inserts
+of the same ID, where there is no existing row to lock. Pulls can continue during a push.
 
 **Timestamps are kept in two places, deliberately.** Each document carries `updatedAt` from
 the writing device's clock; it replicates as data and is what conflict detection compares.
@@ -44,11 +48,9 @@ document exists on the server and the client's assumed `updatedAt` doesn't match
 current one; the server returns the master document and RxDB resolves locally. A blind
 insert over an existing document is treated as a conflict rather than an overwrite.
 
-The conflict check reads the master row `FOR UPDATE` inside the push transaction. This is
-load-bearing on a connection pool: without the lock two concurrent pushes can both pass the
-gate on the same base state and the second silently overwrites the first, and the losing
-client is never told. `server/test/concurrency.test.ts` covers it — it fails without the
-lock.
+The conflict check reads existing rows `FOR UPDATE` inside the push transaction.
+`server/test/concurrency.test.ts` covers competing edits, concurrent blind inserts and
+incremental pulls while a write is uncommitted.
 
 Deletes are soft — `_deleted: true` tombstones replicate like any other change, so a delete
 on one device removes the document on the others.
